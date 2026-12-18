@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>Hand Cube</title>
+<style>
+  :root { --neon: #00ffe0; --ink: #e8fffb; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #000; color: var(--ink);
+    font-family: Vazirmatn, Tahoma, "Segoe UI", sans-serif; touch-action: none;
+  }
+  #video {
+    position: fixed; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scaleX(-1); background: #000;
+  }
+  #scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #status {
+    position: fixed; z-index: 5;
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    right: calc(env(safe-area-inset-right, 0px) + 10px);
+    padding: 6px 12px; border-radius: 999px; font-size: 13px;
+    background: rgba(0, 0, 0, .55); border: 1px solid rgba(255, 255, 255, .18);
+  }
+  #status.found { border-color: var(--neon); color: var(--neon); }
+  #intro {
+    position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 18px; padding: 24px; text-align: center;
+    background: radial-gradient(circle at 50% 35%, #0c2a2a 0%, #02080a 70%);
+  }
+  #intro h1 {
+    margin: 0; direction: ltr; font-size: 40px; letter-spacing: 1px; color: var(--neon);
+    text-shadow: 0 0 18px rgba(0, 255, 224, .55);
+  }
+  #intro p { margin: 0; max-width: 300px; line-height: 1.9; font-size: 15px; opacity: .85; }
+  #startBtn {
+    width: min(78vw, 320px); height: 72px; border-radius: 18px; font: inherit; font-size: 24px;
+    font-weight: 700; color: #00110f; background: var(--neon); border: 0;
+    box-shadow: 0 0 28px rgba(0, 255, 224, .45);
+  }
+  #startBtn:active { transform: scale(.97); }
+  #startBtn:disabled { opacity: .6; }
+  #msg {
+    max-width: 320px; padding: 12px 14px; border-radius: 12px; font-size: 14px; line-height: 1.8;
+    color: #ffd6d6; background: rgba(160, 20, 20, .35); border: 1px solid rgba(255, 120, 120, .6);
+  }
+</style>
+</head>
+<body>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="scene"></canvas>
+  <div id="status">دستت رو بیار جلوی دوربین</div>
+
+  <div id="intro">
+    <h1>Hand Cube</h1>
+    <p>دست خودت را جلوی دوربین بگیر؛ مکعب با دستت حرکت می‌کند. انگشت شست و اشاره را دور و نزدیک کن تا اندازه‌ی مکعب عوض شود.</p>
+    <button id="startBtn" type="button">شروع</button>
+    <div id="msg" hidden></div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+
+  <script>
+  (() => {
+    "use strict";
+
+    const video    = document.getElementById("video");
+    const canvas   = document.getElementById("scene");
+    const statusEl = document.getElementById("status");
+    const intro    = document.getElementById("intro");
+    const startBtn = document.getElementById("startBtn");
+    const msgEl    = document.getElementById("msg");
+
+    const HANDS_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/";
+
+    let renderer, scene, camera, cube, hands;
+    let lm = null;
+    let lastSeen = 0;
+    let busy = false;
+    let lastTime = performance.now();
+    let lastStatus = "";
+
+    const target = { x: 0, y: 0, s: 0.55, rx: 0.5, ry: 0.7, rz: 0 };
+
+    const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+    const smooth = (f, dt) => 1 - Math.pow(1 - f, dt * 60);
+
+    function angLerp(c, t, f) {
+      let d = (t - c) % (Math.PI * 2);
+      if (d > Math.PI) d -= Math.PI * 2;
+      if (d < -Math.PI) d += Math.PI * 2;
+      return c + d * f;
+    }
+
+    function setStatus(text, found) {
+      if (text === lastStatus) return;
+      lastStatus = text;
+      statusEl.textContent = text;
+      statusEl.classList.toggle("found", !!found);
+    }
+
+    function showError(text) {
+      msgEl.textContent = text;
+      msgEl.hidden = false;
+    }
+
+    function buildCube() {
+      const group = new THREE.Group();
+      const h = 0.5;
+      const sides = [-h, h];
+      const layers = [
+        { r: 0.02, mat: new THREE.MeshBasicMaterial({ color: 0x00ffe0 }) },
+        { r: 0.05, mat: new THREE.MeshBasicMaterial({
+            color: 0x00ffe0, transparent: true, opacity: 0.2, depthWrite: false }) }
+      ];
+      for (const L of layers) {
+        const geo = new THREE.CylinderGeometry(L.r, L.r, 1 + L.r * 2, 8, 1);
+        for (const a of sides) {
+          for (const b of sides) {
+            let m = new THREE.Mesh(geo, L.mat);
+            m.position.set(a, 0, b); group.add(m);
+            m = new THREE.Mesh(geo, L.mat);
+            m.rotation.z = Math.PI / 2; m.position.set(0, a, b); group.add(m);
+            m = new THREE.Mesh(geo, L.mat);
+            m.rotation.x = Math.PI / 2; m.position.set(a, b, 0); group.add(m);
+          }
+        }
+      }
+      return group;
+    }
+
+    function initScene() {
+      renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setClearColor(0x000000, 0);
+      scene = new THREE.Scene();
+      camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -10, 10);
+      camera.position.z = 5;
+      cube = buildCube();
+      cube.position.set(target.x, target.y, 0);
+      cube.scale.setScalar(target.s);
+      cube.rotation.set(target.rx, target.ry, target.rz);
+      scene.add(cube);
+      resize();
+      window.addEventListener("resize", resize);
+      window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+    }
+
+    function resize() {
+      const w = window.innerWidth, h = window.innerHeight;
+      renderer.setSize(w, h, false);
+      const aspect = w / h;
+      camera.left = -aspect; camera.right = aspect;
+      camera.top = 1; camera.bottom = -1;
+      camera.updateProjectionMatrix();
+    }
+
+    function toScene(lx, ly) {
+      const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+      const sw = window.innerWidth, sh = window.innerHeight;
+      const k = Math.max(sw / vw, sh / vh);
+      const px = (1 - lx) * vw * k - (vw * k - sw) / 2;
+      const py = ly * vh * k - (vh * k - sh) / 2;
+      return { x: (px / sw * 2 - 1) * (sw / sh), y: -(py / sh * 2 - 1) };
+    }
+
+    function update(now) {
+      const dt = Math.min((now - lastTime) / 1000, 0.1);
+      lastTime = now;
+      const present = lm && (now - lastSeen) < 300;
+
+      if (present) {
+        setStatus("دست پیدا شد ✋", true);
+        const p = toScene(lm[9].x, lm[9].y);
+        target.x = p.x; target.y = p.y;
+        const d = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y);
+        target.s = clamp(0.15 + d * 3.5, 0.15, 1.3);
+        const dx = -(lm[9].x - lm[0].x);
+        const dy = lm[9].y - lm[0].y;
+        const dz = lm[9].z - lm[0].z;
+        target.rz = -Math.atan2(dx, -dy);
+        target.rx = 0.4 + clamp(dz * 8, -1.2, 1.2);
+        target.ry = 0.4 + clamp((lm[5].x - lm[17].x) * 5, -1.5, 1.5);
+      } else {
+        setStatus("دستت رو بیار جلوی دوربین", false);
+        target.x = 0; target.y = 0; target.s = 0.55; target.rz = 0;
+        target.ry += 0.6 * dt;
+        target.rx += 0.35 * dt;
+      }
+
+      const f = smooth(0.25, dt);
+      cube.position.x += (target.x - cube.position.x) * f;
+      cube.position.y += (target.y - cube.position.y) * f;
+      cube.scale.setScalar(cube.scale.x + (target.s - cube.scale.x) * smooth(0.2, dt));
+      cube.rotation.x = angLerp(cube.rotation.x, target.rx, f);
+      cube.rotation.y = angLerp(cube.rotation.y, target.ry, f);
+      cube.rotation.z = angLerp(cube.rotation.z, target.rz, f);
+    }
+
+    function loop(now) {
+      requestAnimationFrame(loop);
+      if (!busy && video.readyState >= 2) {
+        busy = true;
+        hands.send({ image: video })
+          .catch(() => {})
+          .finally(() => { busy = false; });
+      }
+      update(now);
+      renderer.render(scene, camera);
+    }
+
+    function cameraErrorText(e) {
+      switch (e && e.name) {
+        case "NotAllowedError":
+        case "PermissionDeniedError":
+        case "SecurityError":
+          return "اجازه‌ی دوربین داده نشد. روی آیکون قفل کنار آدرس بزن، دوربین را روی «اجازه» بگذار و دوباره «شروع» را بزن.";
+        case "NotFoundError":
+        case "DevicesNotFoundError":
+          return "دوربینی روی این دستگاه پیدا نشد.";
+        case "NotReadableError":
+        case "TrackStartError":
+          return "دوربین الان در دست برنامه‌ی دیگری است. آن برنامه را ببند و دوباره امتحان کن.";
+        default:
+          return "باز کردن دوربین ممکن نشد. صفحه را دوباره باز کن و دوباره امتحان کن.";
+      }
+    }
+
+    async function start() {
+      msgEl.hidden = true;
+
+      if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        showError("دوربین فقط روی صفحه‌ی امن (آدرس https://) کار می‌کند. فایل را روی یک میزبان HTTPS باز کن.");
+        return;
+      }
+      if (typeof THREE === "undefined" || typeof Hands === "undefined") {
+        showError("کتابخانه‌ها بارگذاری نشدند. اینترنتت را بررسی کن و صفحه را دوباره باز کن.");
+        return;
+      }
+
+      startBtn.disabled = true;
+      startBtn.textContent = "در حال باز کردن دوربین…";
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+      } catch (e) {
+        showError(cameraErrorText(e));
+        startBtn.disabled = false;
+        startBtn.textContent = "شروع";
+        return;
+      }
+
+      startBtn.textContent = "در حال بارگذاری مدل دست…";
+      try {
+        hands = new Hands({ locateFile: (f) => HANDS_URL + f });
+        hands.setOptions({
+          maxNumHands: 1,
+          modelComplexity: 0,
+          minDetectionConfidence: 0.6,
+          minTrackingConfidence: 0.5
+        });
+        hands.onResults((res) => {
+          const l = res.multiHandLandmarks;
+          if (l && l.length) { lm = l[0]; lastSeen = performance.now(); }
+        });
+        await hands.initialize();
+      } catch (e) {
+        showError("مدل تشخیص دست بارگذاری نشد. اینترنتت را بررسی کن و دوباره امتحان کن.");
+        startBtn.disabled = false;
+        startBtn.textContent = "شروع";
+        return;
+      }
+
+      initScene();
+      intro.hidden = true;
+      lastTime = performance.now();
+      requestAnimationFrame(loop);
+    }
+
+    startBtn.addEventListener("click", start);
+  })();
+  </script>
+</body>
+</html>
